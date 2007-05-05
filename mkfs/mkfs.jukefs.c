@@ -159,6 +159,100 @@ static char *mp3_name(char *base)
 	return s;
 }
 
+/* ---- scanning ---- */
+
+static int is_mp3(const char *name)
+{
+	size_t n = strlen(name);
+
+	return n > 4 && !strcasecmp(name + n - 4, ".mp3");
+}
+
+static void add_track(const char *path, const struct stat *st)
+{
+	struct id3_tags tags;
+	struct track *t;
+	const char *base;
+	char *title;
+
+	if (st->st_size > 0xffffffffLL) {
+		fprintf(stderr, "mkfs.jukefs: %s: too large, skipped\n", path);
+		return;
+	}
+	if (ntracks + 1 >= JUKEFS_MAX_TRACKS)
+		die("too many files");
+	if (id3_read(path, &tags) < 0) {
+		fprintf(stderr, "mkfs.jukefs: %s: %s, skipped\n",
+			path, strerror(errno));
+		return;
+	}
+	if (ntracks == tracks_alloc) {
+		tracks_alloc = tracks_alloc ? 2 * tracks_alloc : 1024;
+		tracks = xrealloc(tracks, tracks_alloc * sizeof(*tracks));
+	}
+	t = &tracks[ntracks++];
+	memset(t, 0, sizeof(*t));
+	t->path = xstrdup(path);
+	t->size = st->st_size;
+	t->mtime = st->st_mtime;
+	t->trackno = tags.trackno;
+
+	/* no title: file name without .mp3 */
+	base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+	title = tags.title ? tags.title :
+		id3_utf8((const unsigned char *)base, strlen(base) - 4);
+
+	t->str[JUKEFS_F_ARTIST] = clean(tags.artist, "Unknown Artist");
+	t->str[JUKEFS_F_ALBUM] = clean(tags.album, "Unknown Album");
+	t->str[JUKEFS_F_TITLE] = clean(title, "Unknown Title");
+	t->str[JUKEFS_F_GENRE] = clean(tags.genre, "Unknown Genre");
+	t->str[JUKEFS_F_YEAR] = tags.year ? xprintf("%d", tags.year) :
+					    xstrdup("Unknown Year");
+	if (t->trackno)
+		t->str[JUKEFS_F_LEAF] = mp3_name(xprintf("%02u - %s",
+				t->trackno, t->str[JUKEFS_F_TITLE]));
+	else
+		t->str[JUKEFS_F_LEAF] = mp3_name(xstrdup(t->str[JUKEFS_F_TITLE]));
+	t->str[JUKEFS_F_FLAT] = mp3_name(xprintf("%s - %s",
+			t->str[JUKEFS_F_ARTIST], t->str[JUKEFS_F_TITLE]));
+
+	if (verbose > 1)
+		printf("%s\n    %s / %s / %s / %s / %s\n", path,
+		       t->str[JUKEFS_F_ARTIST], t->str[JUKEFS_F_ALBUM],
+		       t->str[JUKEFS_F_LEAF], t->str[JUKEFS_F_GENRE],
+		       t->str[JUKEFS_F_YEAR]);
+}
+
+static int skip_hidden(const struct dirent *d)
+{
+	return d->d_name[0] != '.';
+}
+
+static void scan(const char *dir)
+{
+	struct dirent **list;
+	int i, n;
+
+	n = scandir(dir, &list, skip_hidden, alphasort);
+	if (n < 0) {
+		fprintf(stderr, "mkfs.jukefs: %s: %s\n", dir, strerror(errno));
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		char *path = xprintf("%s/%s", dir, list[i]->d_name);
+		struct stat st;
+
+		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+			scan(path);
+		else if (is_mp3(path) && stat(path, &st) == 0 &&
+			 S_ISREG(st.st_mode))
+			add_track(path, &st);
+		free(path);
+		free(list[i]);
+	}
+	free(list);
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
