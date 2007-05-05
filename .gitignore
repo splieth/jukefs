@@ -4,3 +4,4 @@
 .*.cmd
 .tmp_versions/
 Module.symvers
+mkfs/mkfs.jukefs
