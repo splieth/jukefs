@@ -253,6 +253,49 @@ static void scan(const char *dir)
 	free(list);
 }
 
+/* strtab: every string exactly once. same offset = same string, the
+ * kernel relies on that */
+
+struct str {
+	struct str	*next;
+	u32		off;
+	char		s[1];	/* wtf, why does this work? s[1] and then
+				 * malloc more. cd got it from some kernel code */
+};
+
+#define STR_HASH	65536
+static struct str *str_hash[STR_HASH];
+static char *strtab;
+static size_t strtab_size, strtab_alloc;
+
+static u32 intern(const char *s)
+{
+	unsigned long h = 2166136261UL;
+	const unsigned char *p;
+	struct str *e;
+	size_t len = strlen(s) + 1;
+
+	for (p = (const unsigned char *)s; *p; p++)
+		h = (h ^ *p) * 16777619UL;
+	for (e = str_hash[h % STR_HASH]; e; e = e->next)
+		if (!strcmp(e->s, s))
+			return e->off;
+
+	e = xmalloc(sizeof(*e) + len);
+	strcpy(e->s, s);
+	e->off = strtab_size;
+	e->next = str_hash[h % STR_HASH];
+	str_hash[h % STR_HASH] = e;
+
+	if (strtab_size + len > strtab_alloc) {
+		strtab_alloc = 2 * strtab_alloc + len + 4096;
+		strtab = xrealloc(strtab, strtab_alloc);
+	}
+	memcpy(strtab + strtab_size, s, len);
+	strtab_size += len;
+	return e->off;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
