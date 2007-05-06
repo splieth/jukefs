@@ -296,6 +296,241 @@ static u32 intern(const char *s)
 	return e->off;
 }
 
+/* views: track ids sorted by the view's keys */
+
+static const struct view_def *cur_view;
+
+static int cmp_view(const void *pa, const void *pb)
+{
+	const struct track *a = &tracks[*(const u32 *)pa];
+	const struct track *b = &tracks[*(const u32 *)pb];
+	int l, c;
+
+	for (l = 0; l <= cur_view->depth; l++) {
+		c = strcmp(a->str[cur_view->key[l]], b->str[cur_view->key[l]]);
+		if (c)
+			return c;
+	}
+	return 0;
+}
+
+static void sort_view(const struct view_def *vd, u32 *index)
+{
+	u32 i;
+
+	for (i = 0; i < ntracks; i++)
+		index[i] = i;
+	cur_view = vd;
+	qsort(index, ntracks, sizeof(*index), cmp_view);
+	for (i = 1; i < ntracks; i++)
+		if (cmp_view(&index[i - 1], &index[i]) == 0)
+			die("internal error: duplicate path in /%s", vd->name);
+}
+
+/* ---- writing ---- */
+
+static __le32 le32(u32 v)
+{
+	unsigned char b[4];
+	__le32 r;
+
+	b[0] = v;
+	b[1] = v >> 8;
+	b[2] = v >> 16;
+	b[3] = v >> 24;
+	memcpy(&r, b, 4);
+	return r;
+}
+
+/* must be exactly the kernel's crc32_le(~0, ...) ^ ~0 */
+static u32 crc32(const unsigned char *p, size_t len)
+{
+	u32 crc = ~0U;
+	int k;
+
+	while (len--) {
+		crc ^= *p++;
+		for (k = 0; k < 8; k++)
+			/* -(crc & 1) is 0 or 0xffffffff. magic from the
+			 * internet, but it matches the kernel */
+			crc = (crc >> 1) ^ (0xedb88320U & -(crc & 1));
+	}
+	return ~crc;
+}
+
+static void write_all(int fd, const void *buf, size_t len, const char *what)
+{
+	const char *p = buf;
+	ssize_t n;
+
+	while (len > 0) {
+		n = write(fd, p, len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			die("%s: write: %s", what, strerror(errno));
+		p += n;
+		len -= n;
+	}
+}
+
+static void write_zeros(int fd, size_t len, const char *what)
+{
+	static const char zero[JUKEFS_MAX_BLOCK];
+
+	while (len > 0) {
+		size_t n = len < sizeof(zero) ? len : sizeof(zero);
+
+		write_all(fd, zero, n, what);
+		len -= n;
+	}
+}
+
+static void copy_file(int out, const struct track *t, u32 bs, const char *img)
+{
+	static char buf[65536];
+	u32 left = t->size;
+	ssize_t n;
+	int in;
+
+	in = open(t->path, O_RDONLY);
+	if (in < 0)
+		die("%s: %s", t->path, strerror(errno));
+	while (left > 0) {
+		n = read(in, buf, left < sizeof(buf) ? left : sizeof(buf));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			die("%s: file shrank while building the image", t->path);
+		write_all(out, buf, n, img);
+		left -= n;
+	}
+	close(in);
+	write_zeros(out, (bs - t->size % bs) % bs, img);
+}
+
+static u32 blocks(unsigned long long bytes, u32 bs)
+{
+	unsigned long long n = (bytes + bs - 1) / bs;
+
+	if (n > 0xffffffffULL)
+		die("image too large for jukefs");
+	return n;
+}
+
+static void build(const char *img, u32 bs)
+{
+	struct jukefs_super sb;
+	struct jukefs_track *dt;
+	struct jukefs_view *dv;
+	__le32 *index;
+	unsigned char *meta, *super;
+	unsigned long long cur, meta_size;
+	u32 *ids, i, v, f, meta_block, nblocks;
+	struct stat st;
+	int fd;
+
+	/* names + strings */
+	make_unique(JUKEFS_F_LEAF, 1);
+	make_unique(JUKEFS_F_FLAT, 0);
+	for (v = 0; v < NVIEWS; v++)
+		intern(views[v].name);
+	for (i = 0; i < ntracks; i++)
+		for (f = 0; f < JUKEFS_NFIELDS; f++)
+			tracks[i].off[f] = intern(tracks[i].str[f]);
+
+	/* block 0 superblock, then data, then metadata */
+	cur = 1;
+	for (i = 0; i < ntracks; i++) {
+		tracks[i].start = cur;
+		cur += blocks(tracks[i].size, bs);
+	}
+	meta_size = (unsigned long long)ntracks * sizeof(*dt) +
+		    NVIEWS * sizeof(*dv) +
+		    (unsigned long long)NVIEWS * ntracks * sizeof(*index) +
+		    strtab_size;
+	if (meta_size > 0xffffffffULL ||
+	    cur + blocks(meta_size, bs) > 0xffffffffULL)
+		die("image too large for jukefs");
+	meta_block = cur;
+	nblocks = cur + blocks(meta_size, bs);
+
+	meta = xmalloc(meta_size);
+	memset(meta, 0, meta_size);
+	dt = (struct jukefs_track *)meta;
+	dv = (struct jukefs_view *)(dt + ntracks);
+	index = (__le32 *)(dv + NVIEWS);
+	for (i = 0; i < ntracks; i++) {
+		dt[i].start = le32(tracks[i].start);
+		dt[i].size = le32(tracks[i].size);
+		dt[i].mtime = le32(tracks[i].mtime);
+		dt[i].trackno = le32(tracks[i].trackno);
+		for (f = 0; f < JUKEFS_NFIELDS; f++)
+			dt[i].str[f] = le32(tracks[i].off[f]);
+	}
+	ids = xmalloc(ntracks * sizeof(*ids));
+	for (v = 0; v < NVIEWS; v++) {
+		dv[v].name = le32(intern(views[v].name));
+		dv[v].depth = le32(views[v].depth);
+		for (f = 0; f <= (u32)views[v].depth; f++)
+			dv[v].key[f] = le32(views[v].key[f]);
+		sort_view(&views[v], ids);
+		for (i = 0; i < ntracks; i++)
+			index[v * ntracks + i] = le32(ids[i]);
+	}
+	free(ids);
+	memcpy(index + NVIEWS * ntracks, strtab, strtab_size);
+
+	memset(&sb, 0, sizeof(sb));
+	sb.magic = le32(JUKEFS_MAGIC);
+	sb.version = le32(JUKEFS_VERSION);
+	sb.block_size = le32(bs);
+	sb.ctime = le32(time(NULL));
+	sb.nblocks = le32(nblocks);
+	sb.meta_block = le32(meta_block);
+	sb.meta_size = le32(meta_size);
+	sb.meta_crc = le32(crc32(meta, meta_size));
+	sb.ntracks = le32(ntracks);
+	sb.nviews = le32(NVIEWS);
+	sb.strtab_size = le32(strtab_size);
+
+	/* and out it goes */
+	fd = open(img, O_WRONLY | O_CREAT, 0644);
+	if (fd < 0 || fstat(fd, &st) < 0)
+		die("%s: %s", img, strerror(errno));
+	if (S_ISBLK(st.st_mode)) {
+		off_t dev = lseek(fd, 0, SEEK_END);
+
+		if (dev < 0 || (unsigned long long)dev <
+		    (unsigned long long)nblocks * bs)
+			die("%s: device too small, need %llu bytes", img,
+			    (unsigned long long)nblocks * bs);
+		lseek(fd, 0, SEEK_SET);
+	} else if (S_ISREG(st.st_mode) && ftruncate(fd, 0) < 0) {
+		die("%s: %s", img, strerror(errno));
+	}
+
+	super = xmalloc(bs);
+	memset(super, 0, bs);
+	memcpy(super, &sb, sizeof(sb));
+	write_all(fd, super, bs, img);
+	free(super);
+	for (i = 0; i < ntracks; i++)
+		copy_file(fd, &tracks[i], bs, img);
+	write_all(fd, meta, meta_size, img);
+	write_zeros(fd, (bs - meta_size % bs) % bs, img);
+	if (fsync(fd) < 0 && errno != EINVAL)
+		die("%s: fsync: %s", img, strerror(errno));
+	if (close(fd) < 0)
+		die("%s: %s", img, strerror(errno));
+	free(meta);
+
+	if (verbose)
+		printf("%s: %lu tracks, %u views, %u blocks of %u bytes "
+		       "(%llu KB metadata)\n", img, (unsigned long)ntracks,
+		       (unsigned)NVIEWS, nblocks, bs, meta_size / 1024);
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
