@@ -131,6 +131,191 @@ char *id3_utf8(const unsigned char *s, size_t len)
 	return out;
 }
 
+static char *utf16_to_utf8(const unsigned char *p, size_t len, int be)
+{
+	char *out, *o;
+	size_t i;
+
+	if (len >= 2 && ((p[0] == 0xff && p[1] == 0xfe) ||
+			 (p[0] == 0xfe && p[1] == 0xff))) {
+		be = p[0] == 0xfe;
+		p += 2;
+		len -= 2;
+	}
+	out = o = malloc(len / 2 * 3 + 1);
+	if (!out)
+		return NULL;
+	for (i = 0; i + 1 < len; i += 2) {
+		unsigned long c = be ? p[i] << 8 | p[i + 1] : p[i + 1] << 8 | p[i];
+
+		if (c == 0)
+			break;
+		if (c >= 0xd800 && c < 0xdc00 && i + 3 < len) {
+			unsigned long lo = be ? p[i + 2] << 8 | p[i + 3] :
+						p[i + 3] << 8 | p[i + 2];
+
+			if (lo >= 0xdc00 && lo < 0xe000) {
+				c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+				i += 2;
+			}
+		}
+		if (c >= 0xd800 && c < 0xe000)
+			c = 0xfffd;
+		o = put_utf8(o, c);
+	}
+	*o = '\0';
+	return out;
+}
+
+/* one encoding byte, then the text */
+static char *frame_text(const unsigned char *p, size_t len)
+{
+	if (len < 1)
+		return NULL;
+	switch (p[0]) {
+	case 1:		/* UTF-16 with BOM */
+		return utf16_to_utf8(p + 1, len - 1, 0);
+	case 2:		/* UTF-16BE (v2.4) */
+		return utf16_to_utf8(p + 1, len - 1, 1);
+	default:	/* 0: Latin-1, 3: UTF-8 */
+		return id3_utf8(p + 1, len - 1);
+	}
+}
+
+/* "(17)", "(17)Rock", "17" or "Rock", seen them all */
+static char *genre_name(char *s)
+{
+	char *end;
+	long n;
+
+	if (s[0] == '(' && isdigit((unsigned char)s[1])) {
+		n = strtol(s + 1, &end, 10);
+		if (*end == ')') {
+			if (end[1])
+				return strdup(end + 1);
+			if (n >= 0 && n < (long)NGENRES)
+				return strdup(genres[n]);
+		}
+	}
+	if (!strcmp(s, "(RX)"))
+		return strdup("Remix");
+	if (!strcmp(s, "(CR)"))
+		return strdup("Cover");
+	if (isdigit((unsigned char)s[0])) {
+		n = strtol(s, &end, 10);
+		if (*end == '\0' && n < (long)NGENRES)
+			return strdup(genres[n]);
+	}
+	return strdup(s);
+}
+
+static void set(char **dst, char *val)
+{
+	if (val && *val && !*dst)
+		*dst = val;
+	else
+		free(val);
+}
+
+static void parse_v2(unsigned char *buf, size_t len, int ver, int flags,
+		     struct id3_tags *t)
+{
+	size_t pos = 0;
+
+	if (ver == 3 && (flags & 0x80))
+		len = unsync(buf, len);
+	if (flags & 0x40) {		/* skip the extended header */
+		if (len < 4)
+			return;
+		pos = ver == 3 ? be32(buf) + 4 : synchsafe(buf);
+	}
+
+	while (pos + 10 <= len && buf[pos] != '\0') {
+		const char *id = (const char *)buf + pos;
+		unsigned long size = ver == 4 ? synchsafe(buf + pos + 4) :
+						be32(buf + pos + 4);
+		unsigned int fl = buf[pos + 9];
+		unsigned char *data = buf + pos + 10;
+		size_t dlen = size;
+		char *text;
+
+		pos += 10;
+		if (size > len - pos)
+			break;
+		pos += size;
+
+		if (ver == 3) {
+			if (fl & 0xc0)		/* compressed/encrypted: skip */
+				continue;
+			if (fl & 0x20 && dlen > 0) {	/* skip group id */
+				data++;
+				dlen--;
+			}
+		} else {
+			if (fl & 0x0c)		/* compressed/encrypted: skip */
+				continue;
+			if (fl & 0x40 && dlen > 0) {
+				data++;
+				dlen--;
+			}
+			if (fl & 0x01 && dlen >= 4) {	/* data length */
+				data += 4;
+				dlen -= 4;
+			}
+			if ((fl & 0x02) || (flags & 0x80))
+				dlen = unsync(data, dlen);
+		}
+		if (id[0] != 'T')
+			continue;
+
+		text = frame_text(data, dlen);
+		if (!text)
+			continue;
+		if (!memcmp(id, "TIT2", 4)) {
+			set(&t->title, text);
+		} else if (!memcmp(id, "TPE1", 4)) {
+			set(&t->artist, text);
+		} else if (!memcmp(id, "TALB", 4)) {
+			set(&t->album, text);
+		} else if (!memcmp(id, "TCON", 4)) {
+			set(&t->genre, genre_name(text));
+			free(text);
+		} else if (!memcmp(id, "TYER", 4) || !memcmp(id, "TDRC", 4)) {
+			if (!t->year)
+				t->year = atoi(text);
+			free(text);
+		} else if (!memcmp(id, "TRCK", 4)) {
+			if (!t->trackno)
+				t->trackno = atoi(text);
+			free(text);
+		} else {
+			free(text);
+		}
+	}
+}
+
+static int read_v2(int fd, struct id3_tags *t)
+{
+	unsigned char hdr[10], *buf;
+	unsigned long size;
+	ssize_t n;
+
+	if (pread(fd, hdr, 10, 0) != 10 || memcmp(hdr, "ID3", 3) ||
+	    (hdr[3] != 3 && hdr[3] != 4))
+		return 0;
+	size = synchsafe(hdr + 6);
+	if (size > ID3V2_MAX)
+		size = ID3V2_MAX;
+	buf = malloc(size + 1);
+	if (!buf)
+		return -1;
+	n = pread(fd, buf, size, 10);
+	if (n > 0)
+		parse_v2(buf, n, hdr[3], hdr[5], t);
+	free(buf);
+	return 0;
+}
+
 static char *v1_field(const unsigned char *p, size_t len)
 {
 	char *s = id3_utf8(p, len);
