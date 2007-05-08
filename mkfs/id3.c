@@ -64,6 +64,20 @@ static unsigned long synchsafe(const unsigned char *p)
 	       (p[2] & 0x7f) << 7 | (p[3] & 0x7f);
 }
 
+/* 0xff 0x00 -> 0xff, in place. j lags behind i, looks wrong but isn't
+ * (i think) */
+static size_t unsync(unsigned char *buf, size_t len)
+{
+	size_t i, j;
+
+	for (i = j = 0; i < len; i++) {
+		buf[j++] = buf[i];
+		if (buf[i] == 0xff && i + 1 < len && buf[i + 1] == 0x00)
+			i++;
+	}
+	return j;
+}
+
 static char *put_utf8(char *o, unsigned long c)
 {
 	if (c < 0x80) {
