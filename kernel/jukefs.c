@@ -82,6 +82,42 @@ static inline u32 jk_key(struct jukefs_sb_info *sbi, unsigned int v,
 
 /* ---- superblock & co ---- */
 
+/* all metadata into ram, that's 2 to 3 MB for 20000 tracks. cramfs reads
+ * from disk every time */
+static int jukefs_load_meta(struct super_block *sb, struct jukefs_sb_info *sbi,
+			    u32 block, u32 size, u32 crc)
+{
+	char *p;
+	u32 done, n;
+
+	p = vmalloc(size);
+	if (!p)
+		return -ENOMEM;
+	sbi->meta = p;
+
+	for (done = 0; done < size; done += n) {
+		struct buffer_head *bh = sb_bread(sb, block++);
+
+		if (!bh)
+			return -EIO;
+		n = min_t(u32, size - done, sb->s_blocksize);
+		memcpy(p + done, bh->b_data, n);
+		brelse(bh);
+	}
+	if ((crc32_le(~0, p, size) ^ ~0) != crc)
+		return -EINVAL;
+
+	/* wtf, why does this work with a pointer? -> + ntracks counts in
+	 * structs, not bytes. there was a * sizeof in here first and then
+	 * everything was broken (ms) */
+	sbi->tracks = sbi->meta;
+	sbi->views = (struct jukefs_view *)(sbi->tracks +
+					  sbi->ntracks * sizeof(*sbi->tracks));
+	sbi->index = (__le32 *)(sbi->views + sbi->nviews);
+	sbi->strtab = (const char *)(sbi->index + sbi->nviews * sbi->ntracks);
+	return 0;
+}
+
 static int jukefs_fill_super(struct super_block *sb, void *data, int silent)
 {
 	struct jukefs_sb_info *sbi;
