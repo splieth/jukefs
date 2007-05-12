@@ -23,6 +23,219 @@
 
 #include "jukefs_fs.h"
 
+struct jukefs_sb_info {
+	void			*meta;		/* all of it, in one piece */
+	struct jukefs_track	*tracks;
+	struct jukefs_view	*views;
+	__le32			*index;
+	const char		*strtab;
+	u32			ntracks;
+	u32			nviews;
+	u32			strtab_size;
+	u32			nblocks;
+	u32			ctime;
+};
+
+/* a dir = run [start, end). for the root the entries are the views */
+struct jk_dir {
+	int		root;
+	int		leaf;		/* entries are tracks */
+	unsigned int	view;
+	unsigned int	level;
+	u32		start;
+	u32		end;
+};
+
+static struct super_operations jukefs_sops;
+static struct inode_operations jukefs_dir_iops;
+static const struct file_operations jukefs_dir_fops;
+static const struct address_space_operations jukefs_aops;
+
+static inline struct jukefs_sb_info *JUKEFS_SB(struct super_block *sb)
+{
+	return sb->s_fs_info;
+}
+
+static inline const char *jk_str(struct jukefs_sb_info *sbi, u32 off)
+{
+	return sbi->strtab + off;
+}
+
+static inline unsigned int jk_depth(struct jukefs_sb_info *sbi, unsigned int v)
+{
+	return le32_to_cpu(sbi->views[v].depth);
+}
+
+static inline u32 jk_id(struct jukefs_sb_info *sbi, unsigned int v, u32 pos)
+{
+	return le32_to_cpu(sbi->index[v * sbi->ntracks + pos]);
+}
+
+/* strtab offset of the key on level l at position pos */
+static inline u32 jk_key(struct jukefs_sb_info *sbi, unsigned int v,
+			 unsigned int l, u32 pos)
+{
+	u32 field = le32_to_cpu(sbi->views[v].key[l]);
+
+	return le32_to_cpu(sbi->tracks[jk_id(sbi, v, pos)].str[field]);
+}
+
+/* ---- superblock & co ---- */
+
+static int jukefs_fill_super(struct super_block *sb, void *data, int silent)
+{
+	struct jukefs_sb_info *sbi;
+	struct jukefs_super *ds;
+	struct buffer_head *bh;
+	struct inode *root;
+	u32 bs, version, meta_block, meta_size, meta_crc;
+	u64 want, dev_blocks;
+	int err = -EINVAL;
+
+	sbi = kzalloc(sizeof(*sbi), GFP_KERNEL);
+	if (!sbi)
+		return -ENOMEM;
+	sb->s_fs_info = sbi;
+	sb->s_flags |= MS_RDONLY;
+
+	if (!sb_min_blocksize(sb, JUKEFS_MIN_BLOCK))
+		goto out;
+	bh = sb_bread(sb, 0);
+	if (!bh) {
+		err = -EIO;
+		goto out;
+	}
+	ds = (struct jukefs_super *)bh->b_data;
+	if (le32_to_cpu(ds->magic) != JUKEFS_MAGIC) {
+		brelse(bh);
+		if (!silent)
+			printk(KERN_ERR "jukefs: no jukefs image on %s\n",
+			       sb->s_id);
+		goto out;
+	}
+	version = le32_to_cpu(ds->version);
+	bs = le32_to_cpu(ds->block_size);
+	sbi->ctime = le32_to_cpu(ds->ctime);
+	sbi->nblocks = le32_to_cpu(ds->nblocks);
+	meta_block = le32_to_cpu(ds->meta_block);
+	meta_size = le32_to_cpu(ds->meta_size);
+	meta_crc = le32_to_cpu(ds->meta_crc);
+	sbi->ntracks = le32_to_cpu(ds->ntracks);
+	sbi->nviews = le32_to_cpu(ds->nviews);
+	sbi->strtab_size = le32_to_cpu(ds->strtab_size);
+	brelse(bh);
+
+	if (version != JUKEFS_VERSION) {
+		printk(KERN_ERR "jukefs: %s: unsupported version %u\n",
+		       sb->s_id, version);
+		goto out;
+	}
+	if (bs < JUKEFS_MIN_BLOCK || bs > PAGE_CACHE_SIZE || (bs & (bs - 1)) ||
+	    !sb_set_blocksize(sb, bs)) {
+		printk(KERN_ERR "jukefs: %s: unsupported block size %u\n",
+		       sb->s_id, bs);
+		goto out;
+	}
+
+	dev_blocks = i_size_read(sb->s_bdev->bd_inode) >> sb->s_blocksize_bits;
+	want = (u64)sbi->ntracks * sizeof(struct jukefs_track) +
+	       (u64)sbi->nviews * sizeof(struct jukefs_view) +
+	       (u64)sbi->nviews * sbi->ntracks * sizeof(__le32) +
+	       sbi->strtab_size;
+	if (sbi->nblocks > dev_blocks || sbi->ntracks >= JUKEFS_MAX_TRACKS ||
+	    sbi->nviews == 0 || sbi->nviews > JUKEFS_MAX_VIEWS ||
+	    sbi->strtab_size == 0 || want != meta_size || meta_block == 0 ||
+	    meta_block > sbi->nblocks ||
+	    (((u64)meta_size + bs - 1) >> sb->s_blocksize_bits) >
+	    sbi->nblocks - meta_block) {
+		printk(KERN_ERR "jukefs: %s: bad superblock\n", sb->s_id);
+		goto out;
+	}
+
+	err = jukefs_load_meta(sb, sbi, meta_block, meta_size, meta_crc);
+	if (!err)
+		err = jukefs_check(sb, sbi);
+	if (err) {
+		printk(KERN_ERR "jukefs: %s: corrupt metadata\n", sb->s_id);
+		goto out;
+	}
+
+	sb->s_magic = JUKEFS_MAGIC;
+	sb->s_op = &jukefs_sops;
+	sb->s_maxbytes = 0xffffffff;
+	root = iget(sb, JUKEFS_ROOT_INO);
+	if (!root) {
+		err = -ENOMEM;
+		goto out;
+	}
+	sb->s_root = d_alloc_root(root);
+	if (!sb->s_root) {
+		iput(root);
+		err = -ENOMEM;
+		goto out;
+	}
+	printk(KERN_INFO "jukefs: %s: %u tracks, %u views\n",
+	       sb->s_id, sbi->ntracks, sbi->nviews);
+	return 0;
+
+out:
+	vfree(sbi->meta);
+	kfree(sbi);
+	sb->s_fs_info = NULL;
+	return err;
+}
+
+static void jukefs_put_super(struct super_block *sb)
+{
+	struct jukefs_sb_info *sbi = JUKEFS_SB(sb);
+
+	vfree(sbi->meta);
+	kfree(sbi);
+	sb->s_fs_info = NULL;
+}
+
+static int jukefs_statfs(struct dentry *dentry, struct kstatfs *buf)
+{
+	struct super_block *sb = dentry->d_sb;
+	struct jukefs_sb_info *sbi = JUKEFS_SB(sb);
+
+	buf->f_type = JUKEFS_MAGIC;
+	buf->f_bsize = sb->s_blocksize;
+	buf->f_blocks = sbi->nblocks;
+	buf->f_bfree = buf->f_bavail = buf->f_ffree = 0;
+	buf->f_files = sbi->ntracks;
+	buf->f_namelen = JUKEFS_MAXNAME;
+	return 0;
+}
+
+static int jukefs_remount(struct super_block *sb, int *flags, char *data)
+{
+	*flags |= MS_RDONLY;
+	return 0;
+}
+
+static struct super_operations jukefs_sops = {
+	.read_inode	= jukefs_read_inode,
+	.put_super	= jukefs_put_super,
+	.statfs		= jukefs_statfs,
+	.remount_fs	= jukefs_remount,
+};
+
+static int jukefs_get_sb(struct file_system_type *fs_type, int flags,
+			 const char *dev_name, void *data, struct vfsmount *mnt)
+{
+	return get_sb_bdev(fs_type, flags, dev_name, data, jukefs_fill_super,
+			   mnt);
+}
+
+static struct file_system_type jukefs_fs_type = {
+	.owner		= THIS_MODULE,
+	.name		= "jukefs",
+	.get_sb		= jukefs_get_sb,
+	.kill_sb	= kill_block_super,
+	.fs_flags	= FS_REQUIRES_DEV,
+};
+
 static int __init init_jukefs_fs(void)
 {
 	return register_filesystem(&jukefs_fs_type);
