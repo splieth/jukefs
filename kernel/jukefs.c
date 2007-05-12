@@ -80,6 +80,162 @@ static inline u32 jk_key(struct jukefs_sb_info *sbi, unsigned int v,
 	return le32_to_cpu(sbi->tracks[jk_id(sbi, v, pos)].str[field]);
 }
 
+static int jk_same(struct jukefs_sb_info *sbi, unsigned int v, unsigned int n,
+		   u32 a, u32 b)
+{
+	unsigned int l;
+
+	for (l = 0; l < n; l++)
+		if (jk_key(sbi, v, l, a) != jk_key(sbi, v, l, b))
+			return 0;
+	return 1;
+}
+
+/* end of the run, binary search */
+static u32 jk_run_end(struct jukefs_sb_info *sbi, unsigned int v,
+		      unsigned int n, u32 pos)
+{
+	u32 lo = pos + 1, hi = sbi->ntracks;
+
+	if (n == 0)
+		return sbi->ntracks;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (jk_same(sbi, v, n, mid, pos))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* and the start */
+static u32 jk_run_start(struct jukefs_sb_info *sbi, unsigned int v,
+			unsigned int n, u32 pos)
+{
+	u32 lo = 0, hi = pos;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (jk_same(sbi, v, n, mid, pos))
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
+static void jk_dir(struct jukefs_sb_info *sbi, unsigned long ino,
+		   struct jk_dir *d)
+{
+	if (ino == JUKEFS_ROOT_INO) {
+		d->root = 1;
+		d->leaf = 0;
+		d->view = d->level = 0;
+		d->start = 0;
+		d->end = sbi->nviews;
+		return;
+	}
+	d->root = 0;
+	d->view = JUKEFS_INO_VIEW(ino);
+	d->level = JUKEFS_INO_LEVEL(ino);
+	d->start = JUKEFS_INO_POS(ino);
+	d->end = jk_run_end(sbi, d->view, d->level, d->start);
+	d->leaf = d->level == jk_depth(sbi, d->view);
+}
+
+static inline const char *jk_name(struct jukefs_sb_info *sbi,
+				  struct jk_dir *d, u32 pos)
+{
+	if (d->root)
+		return jk_str(sbi, le32_to_cpu(sbi->views[pos].name));
+	return jk_str(sbi, jk_key(sbi, d->view, d->level, pos));
+}
+
+static unsigned long jk_ino(struct jukefs_sb_info *sbi, struct jk_dir *d,
+			    u32 pos)
+{
+	if (d->root)
+		return JUKEFS_DIR_INO(pos, 0, 0);
+	if (d->leaf)
+		return JUKEFS_TRACK_INO(jk_id(sbi, d->view, pos));
+	return JUKEFS_DIR_INO(d->view, d->level + 1, pos);
+}
+
+static u32 jk_next(struct jukefs_sb_info *sbi, struct jk_dir *d, u32 pos)
+{
+	if (d->root || d->leaf)
+		return pos + 1;
+	return jk_run_end(sbi, d->view, d->level + 1, pos);
+}
+
+static unsigned long jk_parent(struct jukefs_sb_info *sbi, unsigned long ino)
+{
+	unsigned int v = JUKEFS_INO_VIEW(ino), l = JUKEFS_INO_LEVEL(ino);
+
+	if (ino == JUKEFS_ROOT_INO || l == 0)
+		return JUKEFS_ROOT_INO;
+	return JUKEFS_DIR_INO(v, l - 1,
+			      jk_run_start(sbi, v, l - 1, JUKEFS_INO_POS(ino)));
+}
+
+/* does that dir even exist? */
+static int jk_dir_ok(struct jukefs_sb_info *sbi, unsigned long ino)
+{
+	unsigned int v = JUKEFS_INO_VIEW(ino), l = JUKEFS_INO_LEVEL(ino);
+	u32 pos = JUKEFS_INO_POS(ino);
+
+	if (ino == JUKEFS_ROOT_INO)
+		return 1;
+	if (!(ino & JUKEFS_DIR_FLAG) || v >= sbi->nviews ||
+	    l > jk_depth(sbi, v))
+		return 0;
+	if (l == 0)
+		return pos == 0;
+	return pos < sbi->ntracks && jk_run_start(sbi, v, l, pos) == pos;
+}
+
+/* ---- dirs ---- */
+
+static int jukefs_readdir(struct file *filp, void *dirent, filldir_t filldir)
+{
+	struct inode *dir = filp->f_dentry->d_inode;
+	struct jukefs_sb_info *sbi = JUKEFS_SB(dir->i_sb);
+	struct jk_dir d;
+	u32 pos, next;
+
+	if (filp->f_pos == 0) {
+		if (filldir(dirent, ".", 1, 0, dir->i_ino, DT_DIR) < 0)
+			return 0;
+		filp->f_pos = 1;
+	}
+	if (filp->f_pos == 1) {
+		if (filldir(dirent, "..", 2, 1, jk_parent(sbi, dir->i_ino),
+			    DT_DIR) < 0)
+			return 0;
+		filp->f_pos = 2;
+	}
+
+	jk_dir(sbi, dir->i_ino, &d);
+	if (filp->f_pos - 2 >= d.end - d.start)
+		return 0;
+
+	for (pos = d.start + filp->f_pos - 2; pos < d.end; pos = next) {
+		const char *name = jk_name(sbi, &d, pos);
+
+		next = jk_next(sbi, &d, pos);
+		/* filldir wants the offset of THIS entry, not the next one.
+		 * no idea why, it's not written down anywhere. works though */
+		if (filldir(dirent, name, strlen(name), filp->f_pos,
+			    jk_ino(sbi, &d, pos), d.leaf ? DT_REG : DT_DIR) < 0)
+			break;
+		filp->f_pos += next - pos;
+	}
+	return 0;
+}
+
 /* ---- superblock & co ---- */
 
 /* all metadata into ram, that's 2 to 3 MB for 20000 tracks. cramfs reads
