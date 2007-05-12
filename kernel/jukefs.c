@@ -111,8 +111,7 @@ static int jukefs_load_meta(struct super_block *sb, struct jukefs_sb_info *sbi,
 	 * structs, not bytes. there was a * sizeof in here first and then
 	 * everything was broken (ms) */
 	sbi->tracks = sbi->meta;
-	sbi->views = (struct jukefs_view *)(sbi->tracks +
-					  sbi->ntracks * sizeof(*sbi->tracks));
+	sbi->views = (struct jukefs_view *)(sbi->tracks + sbi->ntracks);
 	sbi->index = (__le32 *)(sbi->views + sbi->nviews);
 	sbi->strtab = (const char *)(sbi->index + sbi->nviews * sbi->ntracks);
 	return 0;
