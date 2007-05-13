@@ -80,6 +80,21 @@ static inline u32 jk_key(struct jukefs_sb_info *sbi, unsigned int v,
 	return le32_to_cpu(sbi->tracks[jk_id(sbi, v, pos)].str[field]);
 }
 
+/*
+ * like memcmp, UNSIGNED. the kernel strcmp is signed on some archs and
+ * then all the umlaut bands suddenly sort before ABBA. cost us an evening
+ */
+static int jk_cmp(const char *str, const unsigned char *name, unsigned int len)
+{
+	const char *s = str;
+	unsigned int i;
+
+	for (i = 0; i < len; i++)
+		if (s[i] != name[i])
+			return s[i] - name[i];
+	return s[i] != 0;
+}
+
 static int jk_same(struct jukefs_sb_info *sbi, unsigned int v, unsigned int n,
 		   u32 a, u32 b)
 {
@@ -278,6 +293,52 @@ static int jukefs_readdir(struct file *filp, void *dirent, filldir_t filldir)
 	}
 	return 0;
 }
+
+/* mkfs sorted everything, so binary search */
+static struct dentry *jukefs_lookup(struct inode *dir, struct dentry *dentry,
+				    struct nameidata *nd)
+{
+	struct jukefs_sb_info *sbi = JUKEFS_SB(dir->i_sb);
+	const unsigned char *name = dentry->d_name.name;
+	unsigned int len = dentry->d_name.len;
+	struct inode *inode = NULL;
+	struct jk_dir d;
+	u32 lo, hi;
+
+	if (len > JUKEFS_MAXNAME)
+		return ERR_PTR(-ENAMETOOLONG);
+
+	jk_dir(sbi, dir->i_ino, &d);
+	lo = d.start;
+	hi = d.end;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (jk_cmp(jk_name(sbi, &d, mid), name, len) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	if (lo < d.end && jk_cmp(jk_name(sbi, &d, lo), name, len) == 0) {
+		inode = iget(dir->i_sb, jk_ino(sbi, &d, lo));
+		if (!inode)
+			return ERR_PTR(-ENOMEM);
+	}
+	/* d_add with a NULL inode means "doesn't exist" and the dcache
+	 * remembers that. looks broken, but everybody does it */
+	d_add(dentry, inode);
+	return NULL;
+}
+
+static const struct file_operations jukefs_dir_fops = {
+	.read		= generic_read_dir,
+	.readdir	= jukefs_readdir,
+};
+
+static struct inode_operations jukefs_dir_iops = {
+	.lookup		= jukefs_lookup,
+};
 
 /* ---- superblock & co ---- */
 
