@@ -197,6 +197,49 @@ static int jk_dir_ok(struct jukefs_sb_info *sbi, unsigned long ino)
 	return pos < sbi->ntracks && jk_run_start(sbi, v, l, pos) == pos;
 }
 
+/* ---- inodes ---- */
+
+static void jukefs_read_inode(struct inode *inode)
+{
+	struct jukefs_sb_info *sbi = JUKEFS_SB(inode->i_sb);
+	unsigned long ino = inode->i_ino;
+
+	inode->i_uid = 0;	/* TODO uid/gid as mount options */
+	inode->i_gid = 0;
+	inode->i_mtime.tv_sec = sbi->ctime;
+	inode->i_mtime.tv_nsec = 0;
+
+	if (ino >= JUKEFS_TRACK_INO(0) && ino < JUKEFS_TRACK_INO(sbi->ntracks)) {
+		struct jukefs_track *t = &sbi->tracks[ino - JUKEFS_TRACK_INO(0)];
+		u32 size = le32_to_cpu(t->size);
+
+		inode->i_mode = S_IFREG | S_IRUGO;
+		inode->i_nlink = sbi->nviews;
+		inode->i_size = size;
+		inode->i_blocks = (((u64)size + inode->i_sb->s_blocksize - 1) &
+				   ~(u64)(inode->i_sb->s_blocksize - 1)) >> 9;
+		inode->i_mtime.tv_sec = le32_to_cpu(t->mtime);
+		inode->i_fop = &generic_ro_fops;
+		inode->i_data.a_ops = &jukefs_aops;
+	} else if (jk_dir_ok(sbi, ino)) {
+		struct jk_dir d;
+		u32 pos, n = 0;
+
+		jk_dir(sbi, ino, &d);
+		for (pos = d.start; pos < d.end; pos = jk_next(sbi, &d, pos))
+			n++;
+		inode->i_mode = S_IFDIR | S_IRUGO | S_IXUGO;
+		inode->i_nlink = d.leaf ? 2 : 2 + n;
+		inode->i_size = n;
+		inode->i_op = &jukefs_dir_iops;
+		inode->i_fop = &jukefs_dir_fops;
+	} else {
+		make_bad_inode(inode);
+		return;
+	}
+	inode->i_atime = inode->i_ctime = inode->i_mtime;
+}
+
 /* ---- dirs ---- */
 
 static int jukefs_readdir(struct file *filp, void *dirent, filldir_t filldir)
