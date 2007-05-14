@@ -86,7 +86,7 @@ static inline u32 jk_key(struct jukefs_sb_info *sbi, unsigned int v,
  */
 static int jk_cmp(const char *str, const unsigned char *name, unsigned int len)
 {
-	const char *s = str;
+	const unsigned char *s = (const unsigned char *)str;
 	unsigned int i;
 
 	for (i = 0; i < len; i++)
