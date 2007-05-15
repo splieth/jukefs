@@ -255,6 +255,41 @@ static void jukefs_read_inode(struct inode *inode)
 	inode->i_atime = inode->i_ctime = inode->i_mtime;
 }
 
+/* files are contiguous, so this is one addition. cd says it's the nicest
+ * function in the whole module */
+static int jukefs_get_block(struct inode *inode, sector_t iblock,
+			    struct buffer_head *bh, int create)
+{
+	struct jukefs_sb_info *sbi = JUKEFS_SB(inode->i_sb);
+	struct jukefs_track *t = &sbi->tracks[inode->i_ino - JUKEFS_TRACK_INO(0)];
+	sector_t nblocks;
+
+	if (create)
+		return -EROFS;
+	nblocks = ((u64)le32_to_cpu(t->size) + inode->i_sb->s_blocksize - 1) >>
+		  inode->i_blkbits;
+	if (iblock < nblocks)	/* past EOF: stays unmapped, gets zeroed */
+		map_bh(bh, inode->i_sb, le32_to_cpu(t->start) + iblock);
+	return 0;
+}
+
+static int jukefs_readpage(struct file *file, struct page *page)
+{
+	return mpage_readpage(page, jukefs_get_block);
+}
+
+static int jukefs_readpages(struct file *file, struct address_space *mapping,
+			    struct list_head *pages, unsigned nr_pages)
+{
+	return mpage_readpages(mapping, pages, nr_pages, jukefs_get_block);
+}
+
+static const struct address_space_operations jukefs_aops = {
+	.readpage	= jukefs_readpage,
+	.readpages	= jukefs_readpages,
+	.sync_page	= block_sync_page,
+};
+
 /* ---- dirs ---- */
 
 static int jukefs_readdir(struct file *filp, void *dirent, filldir_t filldir)
