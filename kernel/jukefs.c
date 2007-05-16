@@ -377,6 +377,89 @@ static struct inode_operations jukefs_dir_iops = {
 
 /* ---- superblock & co ---- */
 
+static int jk_name_ok(const char *s)
+{
+	size_t len = strnlen(s, JUKEFS_MAXNAME + 1);
+
+	return len > 0 && len <= JUKEFS_MAXNAME && s[0] != '.' &&
+	       !memchr(s, '/', len);
+}
+
+/* < 0 if a comes before b. 0 means broken: a duplicate, or a string that
+ * is in the strtab twice (then grouping by offset doesn't work) */
+static int jk_order(struct jukefs_sb_info *sbi, unsigned int v, u32 a, u32 b)
+{
+	unsigned int l;
+
+	for (l = 0; l <= jk_depth(sbi, v); l++) {
+		u32 x = jk_key(sbi, v, l, a), y = jk_key(sbi, v, l, b);
+		const char *ys = jk_str(sbi, y);
+
+		if (x != y)
+			return jk_cmp(jk_str(sbi, x),
+				      (const unsigned char *)ys, strlen(ys));
+	}
+	return 0;
+}
+
+/* check everything once, after that we trust the thing blindly */
+static int jukefs_check(struct super_block *sb, struct jukefs_sb_info *sbi)
+{
+	u32 i, v, l, pos;
+
+	if (sbi->strtab[sbi->strtab_size - 1] != '\0')
+		return -EINVAL;
+
+	for (i = 0; i < sbi->ntracks; i++) {
+		struct jukefs_track *t = &sbi->tracks[i];
+		u32 start = le32_to_cpu(t->start);
+		u64 blocks = ((u64)le32_to_cpu(t->size) + sb->s_blocksize - 1) >>
+			     sb->s_blocksize_bits;
+
+		if (start == 0 || start > sbi->nblocks ||
+		    blocks > sbi->nblocks - start)
+			return -EINVAL;
+		for (l = 0; l < JUKEFS_NFIELDS; l++)
+			if (le32_to_cpu(t->str[l]) >= sbi->strtab_size)
+				return -EINVAL;
+	}
+
+	for (v = 0; v < sbi->nviews; v++) {
+		struct jukefs_view *vw = &sbi->views[v];
+		u32 vname = le32_to_cpu(vw->name);
+
+		if (vname >= sbi->strtab_size || !jk_name_ok(jk_str(sbi, vname)))
+			return -EINVAL;
+		if (v > 0) {	/* or lookup in the root breaks */
+			const char *prev = jk_str(sbi,
+					le32_to_cpu(sbi->views[v - 1].name));
+			const char *cur = jk_str(sbi, vname);
+
+			if (jk_cmp(prev, (const unsigned char *)cur,
+				   strlen(cur)) >= 0)
+				return -EINVAL;
+		}
+		if (jk_depth(sbi, v) > JUKEFS_MAX_DEPTH)
+			return -EINVAL;
+		for (l = 0; l <= jk_depth(sbi, v); l++)
+			if (le32_to_cpu(vw->key[l]) >= JUKEFS_NFIELDS)
+				return -EINVAL;
+
+		for (pos = 0; pos < sbi->ntracks; pos++) {
+			if (jk_id(sbi, v, pos) >= sbi->ntracks)
+				return -EINVAL;
+			for (l = 0; l <= jk_depth(sbi, v); l++)
+				if (!jk_name_ok(jk_str(sbi, jk_key(sbi, v, l, pos))))
+					return -EINVAL;
+			if (pos > 0 && jk_order(sbi, v, pos - 1, pos) >= 0)
+				return -EINVAL;
+			if ((pos & 1023) == 0)
+				cond_resched();
+		}
+	}
+	return 0;
+}
+
 /* all metadata into ram, that's 2 to 3 MB for 20000 tracks. cramfs reads
  * from disk every time */
 static int jukefs_load_meta(struct super_block *sb, struct jukefs_sb_info *sbi,
