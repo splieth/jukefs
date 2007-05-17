@@ -242,7 +242,8 @@ static void scan(const char *dir)
 		char *path = xprintf("%s/%s", dir, list[i]->d_name);
 		struct stat st;
 
-		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+		/* links to files yes, to dirs no (cd had a loop in his collection) */
+		if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode))
 			scan(path);
 		else if (is_mp3(path) && stat(path, &st) == 0 &&
 			 S_ISREG(st.st_mode))
