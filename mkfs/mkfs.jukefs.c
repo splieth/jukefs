@@ -253,6 +253,71 @@ static void scan(const char *dir)
 	free(list);
 }
 
+/*
+ * same names get " (2)", " (3)" ... and we keep going until nothing
+ * clashes. LEAF per album, FLAT globally. brute force, but good enough
+ */
+
+static int uniq_field, uniq_per_album;
+
+static int same_name(const struct track *a, const struct track *b)
+{
+	if (uniq_per_album &&
+	    (strcmp(a->str[JUKEFS_F_ARTIST], b->str[JUKEFS_F_ARTIST]) ||
+	     strcmp(a->str[JUKEFS_F_ALBUM], b->str[JUKEFS_F_ALBUM])))
+		return 0;
+	return !strcmp(a->str[uniq_field], b->str[uniq_field]);
+}
+
+static int cmp_uniq(const void *pa, const void *pb)
+{
+	const struct track *a = *(struct track * const *)pa;
+	const struct track *b = *(struct track * const *)pb;
+	int c;
+
+	if (uniq_per_album) {
+		c = strcmp(a->str[JUKEFS_F_ARTIST], b->str[JUKEFS_F_ARTIST]);
+		if (c)
+			return c;
+		c = strcmp(a->str[JUKEFS_F_ALBUM], b->str[JUKEFS_F_ALBUM]);
+		if (c)
+			return c;
+	}
+	c = strcmp(a->str[uniq_field], b->str[uniq_field]);
+	return c ? c : strcmp(a->path, b->path);
+}
+
+static void make_unique(int field, int per_album)
+{
+	struct track **v = xmalloc(ntracks * sizeof(*v));
+	size_t i, first;
+	int changed;
+
+	uniq_field = field;
+	uniq_per_album = per_album;
+	for (i = 0; i < ntracks; i++)
+		v[i] = &tracks[i];
+	do {
+		changed = 0;
+		qsort(v, ntracks, sizeof(*v), cmp_uniq);
+		for (first = 0, i = 1; i < ntracks; i++) {
+			char *name;
+
+			if (!same_name(v[first], v[i])) {
+				first = i;
+				continue;
+			}
+			name = v[i]->str[field];
+			name[strlen(name) - 4] = '\0';		/* drop ".mp3" */
+			v[i]->str[field] = mp3_name(xprintf("%s (%u)", name,
+						    (unsigned)(i - first + 1)));
+			free(name);
+			changed = 1;
+		}
+	} while (changed);
+	free(v);
+}
+
 /* strtab: every string exactly once. same offset = same string, the
  * kernel relies on that */
 
