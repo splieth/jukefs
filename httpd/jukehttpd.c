@@ -397,7 +397,48 @@ static void send_file(int fd, const struct stat *st)
 	char date[64];
 	off_t off;
 
+	if (range[0]) {
+		long long a = -1, b = -1;
+		char *p = range + 6, *e;
+
+		if (strncmp(range, "bytes=", 6) || strchr(range, ','))
+			goto full;		/* can't do that, whole file */
+		if (isdigit((unsigned char)*p)) {
+			a = strtoll(p, &e, 10);
+			p = e;
+		}
+		if (*p++ != '-')
+			goto full;
+		if (isdigit((unsigned char)*p)) {
+			b = strtoll(p, &e, 10);
+			p = e;
+		}
+		if (*p || (a < 0 && b < 0))
+			goto full;
+		if (a < 0) {			/* "-n": the last n bytes */
+			start = b < size ? size - b : 0;
+		} else {
+			start = a;
+			if (b >= 0 && b < end)
+				end = b;
+		}
+		if (start >= size || start > end) {
+			header(416, "Requested Range Not Satisfiable",
+			       "text/plain");
+			fprintf(out, "Content-Range: bytes */%lld\r\n"
+				"Content-Length: 0\r\n\r\n", size);
+			return;
+		}
+		header(206, "Partial Content", "audio/mpeg");
+		fprintf(out, "Content-Range: bytes %lld-%lld/%lld\r\n",
+			start, end, size);
+		goto headers;
+	}
+full:
+	start = 0;
+	end = size - 1;
 	header(200, "OK", "audio/mpeg");
+headers:
 	http_date(date, sizeof(date), st->st_mtime);
 	fprintf(out, "Accept-Ranges: bytes\r\nLast-Modified: %s\r\n"
 		"Content-Length: %lld\r\n\r\n", date, end - start + 1);
