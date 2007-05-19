@@ -401,6 +401,7 @@ static void send_file(int fd, const struct stat *st)
 	http_date(date, sizeof(date), st->st_mtime);
 	fprintf(out, "Accept-Ranges: bytes\r\nLast-Modified: %s\r\n"
 		"Content-Length: %lld\r\n\r\n", date, end - start + 1);
+	fflush(out);	/* or the headers come AFTER the mp3. took an hour to find */
 	if (!strcmp(method, "HEAD"))
 		return;
 
