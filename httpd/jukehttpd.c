@@ -171,6 +171,257 @@ static void print_title(const char *name, int html)
 
 /* ---- html ---- */
 
+static void page_head(const char *title)
+{
+	header(200, "OK", "text/html; charset=utf-8");
+	fputs("\r\n", out);
+	if (!strcmp(method, "HEAD"))
+		return;
+	fputs("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n"
+	      "<html><head><meta http-equiv=\"Content-Type\" "
+	      "content=\"text/html; charset=utf-8\">\n<title>", out);
+	html_esc(title);
+	fputs(" - jukefs</title>\n"
+	      "</head>\n<body>\n<div id=\"head\">"
+	      "<form action=\"/search\" method=\"get\">"
+	      "<input type=\"text\" name=\"q\" size=\"30\"> "
+	      "<input type=\"submit\" value=\"Search\"></form>"
+	      "<a href=\"/\">&#9835; jukefs</a></div>\n<div id=\"main\">\n", out);
+}
+
+static void page_tail(void)
+{
+	fprintf(out, "</div>\n<p class=\"dim\" style=\"margin: 0 16px\">"
+		SERVER "</p>\n</body></html>\n");
+}
+
+static void error_page(int code, const char *reason)
+{
+	header(code, reason, "text/html");
+	fputs("\r\n", out);
+	if (strcmp(method, "HEAD"))
+		fprintf(out, "<html><body><h1>%d %s</h1></body></html>\n",
+			code, reason);
+}
+
+/* Home / artist / Kraftwerk /, every piece is a link */
+static void breadcrumbs(const char *rel)
+{
+	const char *p = rel;
+
+	fputs("<h1><a href=\"/music/\">Home</a> / ", out);
+	while (*p) {
+		size_t n = strcspn(p, "/");
+		char part[NAME_MAX + 1], prefix[PATH_MAX];
+
+		snprintf(part, sizeof(part), "%.*s", (int)n, p);
+		snprintf(prefix, sizeof(prefix), "%.*s", (int)(p - rel + n), rel);
+		fputs("<a href=\"/music/", out);
+		url_esc(prefix);
+		fputs("/\">", out);
+		html_esc(part);
+		fputs("</a> / ", out);
+		p += n;
+		if (*p == '/')
+			p++;
+	}
+	fputs("</h1>\n", out);
+}
+
+struct entry {
+	char	*name;
+	int	dir;
+};
+
+static int cmp_entry(const void *a, const void *b)
+{
+	const struct entry *x = a, *y = b;
+
+	if (x->dir != y->dir)
+		return y->dir - x->dir;
+	return strcmp(x->name, y->name);
+}
+
+/* read a dir, -1 if it's not there */
+static int read_dir(const char *rel, struct entry **list)
+{
+	char full[PATH_MAX], path[PATH_MAX];
+	struct dirent *d;
+	struct stat st;
+	int n = 0, alloc = 0;
+	DIR *dir;
+
+	full_path(full, sizeof(full), rel);
+	dir = opendir(full);
+	if (!dir)
+		return -1;
+	*list = NULL;
+	while ((d = readdir(dir))) {
+		int isdir;
+
+		if (d->d_name[0] == '.')
+			continue;
+		if (d->d_type == DT_DIR || d->d_type == DT_REG) {
+			isdir = d->d_type == DT_DIR;
+		} else {
+			snprintf(path, sizeof(path), "%s/%s", full, d->d_name);
+			if (stat(path, &st) < 0)
+				continue;
+			isdir = S_ISDIR(st.st_mode);
+		}
+		if (n == alloc) {
+			alloc = alloc ? 2 * alloc : 64;
+			*list = realloc(*list, alloc * sizeof(**list));
+			if (!*list)
+				exit(1);
+		}
+		(*list)[n].name = strdup(d->d_name);
+		(*list)[n].dir = isdir;
+		n++;
+	}
+	closedir(dir);
+	qsort(*list, n, sizeof(**list), cmp_entry);
+	return n;
+}
+
+/* recursive and sorted, fn for every file. fn != 0 -> stop */
+typedef int (*walk_fn)(const char *rel, const char *name, void *arg);
+
+static int walk(const char *rel, walk_fn fn, void *arg, int depth)
+{
+	struct entry *list;
+	char sub[PATH_MAX];
+	int i, n, stop = 0;
+
+	n = read_dir(rel, &list);
+	if (n < 0 || depth > MAX_DEPTH)
+		return 0;
+	for (i = 0; i < n; i++) {
+		snprintf(sub, sizeof(sub), "%s%s%s", rel, *rel ? "/" : "",
+			 list[i].name);
+		if (!stop)
+			stop = list[i].dir ? walk(sub, fn, arg, depth + 1) :
+					     fn(sub, list[i].name, arg);
+		free(list[i].name);
+	}
+	free(list);
+	return stop;
+}
+
+static void page_index(void)
+{
+	char image[PATH_MAX];
+	struct entry *list, *all;
+	int i, n, ntracks;
+	ssize_t len;
+
+	n = read_dir("", &list);
+	ntracks = read_dir("all", &all);
+	for (i = 0; i < ntracks; i++)
+		free(all[i].name);
+	if (ntracks >= 0)
+		free(all);
+	page_head("Home");
+	if (!strcmp(method, "HEAD"))
+		return;
+	fputs("<h1>Browse</h1>\n<table>\n", out);
+	for (i = 0; i < n; i++) {
+		fputs("<tr><td><a href=\"/music/", out);
+		url_esc(list[i].name);
+		fputs("/\">", out);
+		html_esc(list[i].name);
+		fputs("</a></td></tr>\n", out);
+		free(list[i].name);
+	}
+	if (n >= 0)
+		free(list);
+	fputs("</table>\n<p class=\"dim\">", out);
+	if (ntracks >= 0)
+		fprintf(out, "%d tracks. ", ntracks);
+
+	fputs("</p>\n", out);
+	page_tail();
+}
+
+static void page_dir(const char *rel)
+{
+	struct entry *list;
+	char sub[PATH_MAX];
+	int i, n;
+
+	n = read_dir(rel, &list);
+	if (n < 0) {
+		error_page(404, "Not Found");
+		return;
+	}
+	page_head(*rel ? rel : "Music");
+	if (!strcmp(method, "HEAD"))
+		return;
+	breadcrumbs(rel);
+	if (*rel) {
+		fputs("<p>Play all: <a href=\"/m3u/", out);
+		url_esc(rel);
+		fputs(".m3u\">m3u playlist</a></p>\n", out);
+	}
+	fputs("<table>\n", out);
+	for (i = 0; i < n; i++) {
+		snprintf(sub, sizeof(sub), "%s%s%s", rel, *rel ? "/" : "",
+			 list[i].name);
+		fputs("<tr><td>", out);
+		if (list[i].dir) {
+			fputs("<a href=\"", out);
+			url_esc(list[i].name);
+			fputs("/\">", out);
+			html_esc(list[i].name);
+			fputs("/</a></td><td class=\"act\">", out);
+		} else {
+			fputs("<a href=\"/m3u/", out);
+			url_esc(sub);
+			fputs(".m3u\">", out);
+			print_title(list[i].name, 1);
+			fputs("</a></td><td class=\"act\">", out);
+			track_links(sub);
+		}
+		fputs("</td></tr>\n", out);
+		free(list[i].name);
+	}
+	fputs("</table>\n", out);
+	free(list);
+	page_tail();
+}
+
+static void serve_music(const char *rel)
+{
+	char full[PATH_MAX];
+	struct stat st;
+	int fd;
+
+	full_path(full, sizeof(full), rel);
+	if (stat(full, &st) < 0) {
+		error_page(errno == ENOENT ? 404 : 403,
+			   errno == ENOENT ? "Not Found" : "Forbidden");
+		return;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		size_t n = strlen(uri);
+
+		if (n == 0 || uri[n - 1] != '/') {	/* or relative links break */
+			header(301, "Moved Permanently", "text/html");
+			fprintf(out, "Location: %s/\r\n\r\n", uri);
+			return;
+		}
+		page_dir(rel);
+		return;
+	}
+	fd = open(full, O_RDONLY);
+	if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		error_page(403, "Forbidden");
+		return;
+	}
+	send_file(fd, &st);
+	close(fd);
+}
+
 /* ---- request ---- */
 
 static void read_request(int fd)
