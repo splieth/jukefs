@@ -390,6 +390,36 @@ static void page_dir(const char *rel)
 	page_tail();
 }
 
+/* whole file or one range. TODO multiple ranges */
+static void send_file(int fd, const struct stat *st)
+{
+	long long start = 0, end = st->st_size - 1, size = st->st_size;
+	char date[64];
+	off_t off;
+
+	header(200, "OK", "audio/mpeg");
+	http_date(date, sizeof(date), st->st_mtime);
+	fprintf(out, "Accept-Ranges: bytes\r\nLast-Modified: %s\r\n"
+		"Content-Length: %lld\r\n\r\n", date, end - start + 1);
+	if (!strcmp(method, "HEAD"))
+		return;
+
+	off = start;
+	while (off <= end) {
+		size_t chunk = end - off + 1 > (1 << 20) ? 1 << 20 :
+			       end - off + 1;
+		ssize_t n;
+
+		alarm(60);		/* if you hang, you're out */
+		n = sendfile(fileno(out), fd, &off, chunk);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		sent += n;
+	}
+}
+
 static void serve_music(const char *rel)
 {
 	char full[PATH_MAX];
