@@ -555,6 +555,134 @@ static void serve_m3u(char *rel)
 			  NULL);
 }
 
+/*
+ * search: the paths already contain all the tags, so we just search the
+ * paths. "electronic 1977" finds genre/ and year/ alike. a track has many
+ * paths but only one inode -> show it once.
+ * ms: best hack in the whole project.
+ */
+
+struct search {
+	char	**words;
+	int	nwords;
+	ino_t	*seen;		/* hash set, open addressing */
+	size_t	seen_size;
+	size_t	nseen;
+	int	hits;
+};
+
+static int seen_add(struct search *s, ino_t ino)
+{
+	size_t i;
+
+	if (2 * (s->nseen + 1) > s->seen_size) {
+		ino_t *old = s->seen;
+		size_t j, n = s->seen_size;
+
+		s->seen_size = n ? 2 * n : 1024;
+		s->seen = calloc(s->seen_size, sizeof(ino_t));
+		if (!s->seen)
+			exit(1);
+		s->nseen = 0;
+		for (j = 0; j < n; j++)
+			if (old[j])
+				seen_add(s, old[j]);
+		free(old);
+	}
+	for (i = ino % s->seen_size; s->seen[i]; i = (i + 1) % s->seen_size)
+		if (s->seen[i] == ino)
+			return 0;
+	s->seen[i] = ino;
+	s->nseen++;
+	return 1;
+}
+
+/* ascii + latin-1 in utf-8 (ae oe ue ...), or nobody finds die aerzte */
+static char *lower(const char *s)
+{
+	unsigned char *l = (unsigned char *)strdup(s), *p;
+
+	if (!l)
+		exit(1);
+	for (p = l; *p; p++) {
+		*p = tolower(*p);
+		if (p[0] == 0xc3 && p[1] >= 0x80 && p[1] <= 0x9e && p[1] != 0x97)
+			*++p += 0x20;
+	}
+	return (char *)l;
+}
+
+static int search_entry(const char *rel, const char *name, void *arg)
+{
+	struct search *s = arg;
+	char full[PATH_MAX], *l = lower(rel);
+	struct stat st;
+	int i, match = 1;
+
+	for (i = 0; i < s->nwords && match; i++)
+		match = strstr(l, s->words[i]) != NULL;
+	free(l);
+	full_path(full, sizeof(full), rel);
+	if (!match || stat(full, &st) < 0 || !seen_add(s, st.st_ino))
+		return 0;
+
+	fputs("<tr><td><a href=\"/m3u/", out);
+	url_esc(rel);
+	fputs(".m3u\">", out);
+	print_title(name, 1);
+	fputs("</a><br><span class=\"dim\">", out);
+	html_esc(rel);
+	fputs("</span></td><td class=\"act\">", out);
+	track_links(rel);
+	fputs("</td></tr>\n", out);
+	return ++s->hits >= MAX_HITS;
+}
+
+static void page_search(char *query)
+{
+	struct search s;
+	char *q = NULL, *p, *tok;
+	struct entry *top;
+	int i, n, stop = 0;
+
+	for (p = strtok(query, "&"); p; p = strtok(NULL, "&"))
+		if (!strncmp(p, "q=", 2) && url_decode(p + 2, 1) == 0)
+			q = p + 2;
+	memset(&s, 0, sizeof(s));
+	page_head("Search");
+	if (!strcmp(method, "HEAD"))
+		return;
+	fputs("<h1>Search: ", out);
+	html_esc(q ? q : "");
+	fputs("</h1>\n<table>\n", out);
+
+	s.words = calloc(q ? strlen(q) / 2 + 1 : 1, sizeof(char *));
+	for (tok = q ? strtok(q, " \t") : NULL; tok; tok = strtok(NULL, " \t"))
+		s.words[s.nwords++] = lower(tok);
+
+	/* artist first, those paths read nicest */
+	n = s.nwords ? read_dir("", &top) : 0;
+	for (i = 0; i < n && !stop; i++)
+		if (top[i].dir && !strcmp(top[i].name, "artist"))
+			stop = walk(top[i].name, search_entry, &s, 1);
+	for (i = 0; i < n && !stop; i++)
+		if (top[i].dir && strcmp(top[i].name, "artist"))
+			stop = walk(top[i].name, search_entry, &s, 1);
+	for (i = 0; i < n; i++)
+		free(top[i].name);
+	if (n > 0)
+		free(top);
+
+	fputs("</table>\n<p class=\"dim\">", out);
+	if (s.hits >= MAX_HITS)
+		fprintf(out, "Only the first %d hits are shown.", MAX_HITS);
+	else
+		fprintf(out, "%d track%s found.", s.hits,
+			s.hits == 1 ? "" : "s");
+	fputs("</p>\n", out);
+	page_tail();
+}
+
 /* ---- request ---- */
 
 static void read_request(int fd)
@@ -644,6 +772,8 @@ static void handle(int fd, const struct sockaddr_in *peer)
 
 	if (!strcmp(path, "/"))
 		page_index();
+	else if (!strcmp(path, "/search"))
+		page_search(query ? query : empty);
 	else if (!strncmp(path, "/music/", 7))
 		serve_music(path + 7);
 	else if (!strncmp(path, "/m3u/", 5))
