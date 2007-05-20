@@ -204,6 +204,16 @@ static void error_page(int code, const char *reason)
 			code, reason);
 }
 
+/* m3u for winamp/vlc, or download */
+static void track_links(const char *rel)
+{
+	fputs("<a href=\"/m3u/", out);
+	url_esc(rel);
+	fputs(".m3u\">m3u</a> | <a href=\"/music/", out);
+	url_esc(rel);
+	fputs("\">download</a>", out);
+}
+
 /* Home / artist / Kraftwerk /, every piece is a link */
 static void breadcrumbs(const char *rel)
 {
@@ -494,6 +504,42 @@ static void serve_music(const char *rel)
 	close(fd);
 }
 
+static int m3u_entry(const char *rel, const char *name, void *arg)
+{
+	fputs("#EXTINF:-1,", out);
+	print_title(name, 0);
+	fprintf(out, "\r\nhttp://%s/music/", host);
+	url_esc(rel);
+	fputs("\r\n", out);
+	return 0;
+}
+
+/* playlist for one file or everything below a dir */
+static void serve_m3u(char *rel)
+{
+	char full[PATH_MAX];
+	size_t n = strlen(rel);
+	struct stat st;
+
+	if (n > 4 && !strcmp(rel + n - 4, ".m3u"))
+		rel[n - 4] = '\0';
+	full_path(full, sizeof(full), rel);
+	if (stat(full, &st) < 0) {
+		error_page(404, "Not Found");
+		return;
+	}
+	header(200, "OK", "audio/x-mpegurl");
+	fputs("\r\n", out);
+	if (!strcmp(method, "HEAD"))
+		return;
+	fputs("#EXTM3U\r\n", out);
+	if (S_ISDIR(st.st_mode))
+		walk(rel, m3u_entry, NULL, 0);
+	else
+		m3u_entry(rel, strrchr(rel, '/') ? strrchr(rel, '/') + 1 : rel,
+			  NULL);
+}
+
 /* ---- request ---- */
 
 static void read_request(int fd)
@@ -585,6 +631,8 @@ static void handle(int fd, const struct sockaddr_in *peer)
 		page_index();
 	else if (!strncmp(path, "/music/", 7))
 		serve_music(path + 7);
+	else if (!strncmp(path, "/m3u/", 5))
+		serve_m3u(path + 5);
 	else if (!strcmp(path, "/music"))
 		serve_music("");
 	else
