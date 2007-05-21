@@ -559,7 +559,7 @@ static void serve_m3u(char *rel)
  * search: the paths already contain all the tags, so we just search the
  * paths. "electronic 1977" finds genre/ and year/ alike. a track has many
  * paths but only one inode -> show it once.
- * ms: best hack in the whole project.
+ * ms: best hack in the whole project. cd: no, get_block.
  */
 
 struct search {
