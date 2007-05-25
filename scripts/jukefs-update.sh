@@ -51,6 +51,15 @@ lock() {
 	trap 'exit 1' INT TERM
 }
 
+# 2.6.20 doesn't clean up loop devices by itself, so we do it by hand
+free_loop() {
+	for dev in /dev/loop[0-9] /dev/loop[0-9][0-9]; do
+		[ -b "$dev" ] || continue
+		losetup "$dev" >/dev/null 2>&1 || { echo "$dev"; return 0; }
+	done
+	return 1
+}
+
 # mount_image <name>
 mount_image() {
 	img=$BASE/images/$1.img
