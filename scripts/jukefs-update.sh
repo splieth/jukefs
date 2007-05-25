@@ -143,7 +143,10 @@ update() {
 		die "new image $name looks broken, keeping ${cur#mnt/}"
 	fi
 
-	ln -sfn "mnt/$name" "$BASE/current"
+	# rename(2) is atomic. ln -sfn alone unlinks first and then there's
+	# no music at all for a moment
+	ln -sfn "mnt/$name" "$BASE/current.new"
+	mv -T "$BASE/current.new" "$BASE/current"
 	log "now serving $name"
 	gc
 }
