@@ -364,6 +364,13 @@ static void page_index(void)
 	if (ntracks >= 0)
 		fprintf(out, "%d tracks. ", ntracks);
 
+	/* which image is live right now. handy for debugging the update */
+	len = readlink(root, image, sizeof(image) - 1);
+	if (len > 0) {
+		image[len] = '\0';
+		fputs("Image: ", out);
+		html_esc(strrchr(image, '/') ? strrchr(image, '/') + 1 : image);
+	}
 	fputs("</p>\n", out);
 	page_tail();
 }
