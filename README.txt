@@ -39,3 +39,56 @@ only .mp3. no ogg, no wma, no m4a.
 nobody can delete or change anything through the jukebox, the whole thing is read-only.
 
 
+for the nerds
+-------------
+
+it's a filesystem. kernel module for linux 2.6.20, the music shows up like this:
+
+  /all/Kraftwerk - Europa Endlos.mp3
+  /artist/Kraftwerk/Trans Europa Express/01 - Europa Endlos.mp3
+  /genre/Electronic/Kraftwerk/Trans Europa Express/01 - Europa Endlos.mp3
+  /year/1977/Kraftwerk/Trans Europa Express/01 - Europa Endlos.mp3
+
+all four are the same file (same inode). the web server is just a frontend for these dirs, the search just searches the paths (they contain all the tags anyway).
+
+  kernel/      jukefs.ko
+  include/     jukefs_fs.h, the on-disk format (TODO document it properly)
+  mkfs/        mkfs.jukefs + the id3 parser
+  httpd/       jukehttpd
+  scripts/     jukefs-update.sh, for cron
+  tests/       fake mp3s + the test script
+
+how it works:
+
+  /srv/music  --mkfs.jukefs-->  images/juke-<time>.img
+              --mount -o loop-> mnt/juke-<time>/{all,artist,genre,year}
+  current -> mnt/juke-<time>    <- jukehttpd reads through this link
+
+- mkfs.jukefs does all the hard stuff (tags, charsets, cleaning names, dupes, sorting) and writes an image, like cramfs. the kernel never writes anything, that's why the module is about as small as romfs.
+- dirs aren't stored anywhere. every view is a sorted list of track ids and a dir is the piece of it where the first keys are equal. the inode number encodes view, level and start, so read_inode computes it all.
+- files are stored in one piece, get_block is start + iblock. reading goes through the page cache, so sendfile works for free.
+- on mount the metadata goes into ram (2-3 MB for 20000 tracks) and gets checked once. after that, no more checks.
+- the nightly update builds a new image next to the old one, mounts it and switches the "current" link with ln -sfn + mv -T (rename is atomic). the old one gets umount -l, running streams keep reading from it. 2.6.20 doesn't free loop devices by itself, so the script retries losetup -d every run until nobody uses the old image anymore.
+- jukehttpd resolves the link on every request, so no restart needed. fork() per connection, blocking sendfile().
+
+running your own:
+
+  make && sudo make install && sudo modprobe jukefs
+  sudo mkdir -p /srv/juke
+  sudo MUSIC=/srv/music BASE=/srv/juke jukefs-update.sh
+  sudo -u nobody jukehttpd -d -p 8000 -r /srv/juke/current 2>>/var/log/jukehttpd.log
+
+other kernel tree: make KDIR=/usr/src/linux-2.6.20. just an image to play with: mkfs.jukefs -v /srv/music music.img (-v prints all the tags), then mount -t jukefs -o loop,ro music.img /mnt/juke.
+
+the cron job, with MUSIC and BASE in /etc/default/jukefs:
+
+  30 3 * * *  root  /usr/local/sbin/jukefs-update.sh >>/var/log/jukefs.log 2>&1
+
+it only rebuilds if something under $MUSIC changed (-f forces it). after a reboot, in /etc/rc.local before "exit 0":
+
+  modprobe jukefs
+  /usr/local/sbin/jukefs-update.sh mount
+  sudo -u nobody /usr/local/sbin/jukehttpd -d -r /srv/juke/current 2>>/var/log/jukehttpd.log
+
+tests (needs root): sudo tests/run-tests.sh kernel/jukefs.ko
+
