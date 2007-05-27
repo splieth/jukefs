@@ -92,3 +92,9 @@ it only rebuilds if something under $MUSIC changed (-f forces it). after a reboo
 
 tests (needs root): sudo tests/run-tests.sh kernel/jukefs.ko
 
+known stuff / TODO:
+
+- max 2^25 tracks, 16 views, 4 GB per file
+- no id3v2.2, compressed or encrypted id3 frames get skipped
+- jukehttpd: no keep-alive, only one range per request
+- TODO write the on-disk format down properly
