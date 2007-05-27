@@ -1,3 +1,4 @@
+tests/vm/out/
 *.o
 *.ko
 *.mod.c
