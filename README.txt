@@ -98,3 +98,9 @@ known stuff / TODO:
 - no id3v2.2, compressed or encrypted id3 frames get skipped
 - jukehttpd: no keep-alive, only one range per request
 - TODO write the on-disk format down properly
+
+
+2026
+====
+Found this when retiring my private gitosis server from <it's been a while>. Thought this might be worth saving :D
+I might add something to test this at a later point in time (probably won't)...
